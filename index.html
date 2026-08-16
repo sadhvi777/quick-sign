@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interactive PDF Signer</title>
+  
+  <!-- PDF.js for preview -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <!-- PDF-lib for editing -->
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; display: flex; gap: 24px; }
+    #sidebar { width: 300px; display: flex; flex-direction: column; gap: 16px; }
+    #viewer-container { flex: 1; height: 90vh; overflow-y: auto; background: #525659; padding: 20px; border-radius: 8px; }
+    .page-container { position: relative; margin: 0 auto 20px auto; background: white; box-shadow: 0 4px 8px rgba(0,0,0,0.3); }
+    canvas { display: block; width: 100%; height: 100%; }
+    .sig-canvas { border: 2px dashed #ccc; background: #fafafa; cursor: crosshair; }
+    .draggable-sig { border: 2px dashed #2563eb; cursor: grab; max-width: 200px; }
+    .placed-sig { position: absolute; border: 1px dashed #2563eb; cursor: move; }
+    button { padding: 10px; background: #2563eb; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+    button.secondary { background: #6b7280; }
+  </style>
+</head>
+<body>
+
+  <div id="sidebar">
+    <h3>1. Upload PDF</h3>
+    <input type="file" id="pdfInput" accept="application/pdf">
+
+    <h3>2. Create Signature</h3>
+    <canvas id="drawCanvas" class="sig-canvas" width="260" height="100"></canvas>
+    <button id="clearSigBtn" class="secondary">Clear Signature</button>
+    <button id="prepSigBtn">Generate Draggable Signature</button>
+
+    <div id="sigPreviewContainer" style="display:none;">
+      <h3>3. Drag to Page</h3>
+      <img id="draggableSignature" class="draggable-sig" draggable="true" title="Drag me onto a page!">
+    </div>
+
+    <button id="downloadBtn" style="margin-top: auto;">Download Signed PDF</button>
+  </div>
+
+  <div id="viewer-container"></div>
+
+<script>
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+  let rawPdfBytes = null;
+  let pdfDocObj = null;
+  let signatureDataUrl = null;
+  let placedSignatures = []; // Stores placed signature metadata
+
+  // --- 1. Draw Signature Setup ---
+  const drawCanvas = document.getElementById('drawCanvas');
+  const drawCtx = drawCanvas.getContext('2d');
+  let isDrawing = false;
+  drawCtx.lineWidth = 2;
+  drawCtx.lineCap = 'round';
+
+  drawCanvas.addEventListener('mousedown', e => {
+    isDrawing = true;
+    drawCtx.beginPath();
+    drawCtx.moveTo(e.offsetX, e.offsetY);
+  });
+  drawCanvas.addEventListener('mousemove', e => {
+    if (isDrawing) {
+      drawCtx.lineTo(e.offsetX, e.offsetY);
+      drawCtx.stroke();
+    }
+  });
+  window.addEventListener('mouseup', () => isDrawing = false);
+
+  document.getElementById('clearSigBtn').addEventListener('click', () => {
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  });
+
+  document.getElementById('prepSigBtn').addEventListener('click', () => {
+    signatureDataUrl = drawCanvas.toDataURL('image/png');
+    const dragImg = document.getElementById('draggableSignature');
+    dragImg.src = signatureDataUrl;
+    document.getElementById('sigPreviewContainer').style.display = 'block';
+  });
+
+  // Drag setup
+  document.getElementById('draggableSignature').addEventListener('dragstart', e => {
+    e.dataTransfer.setData('text/plain', 'signature');
+  });
+
+  // --- 2. Render PDF Pages ---
+  document.getElementById('pdfInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    rawPdfBytes = await file.arrayBuffer();
+    pdfDocObj = await pdfjsLib.getDocument({ data: rawPdfBytes.slice(0) }).promise;
+    
+    const container = document.getElementById('viewer-container');
+    container.innerHTML = '';
+    placedSignatures = [];
+
+    for (let pageNum = 1; pageNum <= pdfDocObj.numPages; pageNum++) {
+      const page = await pdfDocObj.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.2 });
+
+      const pageWrapper = document.createElement('div');
+      pageWrapper.className = 'page-container';
+      pageWrapper.dataset.pageNum = pageNum;
+      pageWrapper.style.width = `${viewport.width}px`;
+      pageWrapper.style.height = `${viewport.height}px`;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+
+      const renderCtx = { canvasContext: canvas.getContext('2d'), viewport };
+      await page.render(renderCtx).promise;
+
+      pageWrapper.appendChild(canvas);
+      setupDropZone(pageWrapper, viewport);
+      container.appendChild(pageWrapper);
+    }
+  });
+
+  // --- 3. Drop Zone Handling ---
+  function setupDropZone(pageWrapper, viewport) {
+    pageWrapper.addEventListener('dragover', e => e.preventDefault());
+
+    pageWrapper.addEventListener('drop', e => {
+      e.preventDefault();
+      if (!signatureDataUrl) return;
+
+      const rect = pageWrapper.getBoundingClientRect();
+      const dropX = e.clientX - rect.left;
+      const dropY = e.clientY - rect.top;
+
+      const sigWidth = 120;
+      const sigHeight = 45;
+      const pageNum = parseInt(pageWrapper.dataset.pageNum);
+
+      // Render visible element on UI
+      const placedImg = document.createElement('img');
+      placedImg.src = signatureDataUrl;
+      placedImg.className = 'placed-sig';
+      placedImg.style.width = `${sigWidth}px`;
+      placedImg.style.height = `${sigHeight}px`;
+      placedImg.style.left = `${dropX}px`;
+      placedImg.style.top = `${dropY}px`;
+      pageWrapper.appendChild(placedImg);
+
+      // Record placement metadata
+      placedSignatures.push({
+        pageNum,
+        dropX,
+        dropY,
+        sigWidth,
+        sigHeight,
+        displayWidth: viewport.width,
+        displayHeight: viewport.height
+      });
+    });
+  }
+
+  // --- 4. Export Signed PDF with PDF-lib ---
+  document.getElementById('downloadBtn').addEventListener('click', async () => {
+    if (!rawPdfBytes || !placedSignatures.length) {
+      alert('Upload a PDF and place at least one signature.');
+      return;
+    }
+
+    const { PDFDocument } = PDFLib;
+    const pdfDoc = await PDFDocument.load(rawPdfBytes);
+    const embeddedImg = await pdfDoc.embedPng(signatureDataUrl);
+
+    for (const item of placedSignatures) {
+      const page = pdfDoc.getPages()[item.pageNum - 1];
+      const { width: pdfWidth, height: pdfHeight } = page.getSize();
+
+      // Convert HTML DOM coordinates to PDF coordinates
+      const scaleX = pdfWidth / item.displayWidth;
+      const scaleY = pdfHeight / item.displayHeight;
+
+      const targetWidth = item.sigWidth * scaleX;
+      const targetHeight = item.sigHeight * scaleY;
+
+      // HTML top-left (0,0) to PDF bottom-left (0,0) conversion
+      const pdfX = item.dropX * scaleX;
+      const pdfY = pdfHeight - (item.dropY * scaleY) - targetHeight;
+
+      page.drawImage(embeddedImg, {
+        x: pdfX,
+        y: pdfY,
+        width: targetWidth,
+        height: targetHeight
+      });
+    }
+
+    const modifiedBytes = await pdfDoc.save();
+    const blob = new Blob([modifiedBytes], { type: 'application/pdf' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'signed_document.pdf';
+    link.click();
+  });
+</script>
+
+</body>
+</html>
